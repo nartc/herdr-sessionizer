@@ -20,3 +20,24 @@ export function fzfMissingMessage(): string {
     "  Docs: https://github.com/junegunn/fzf#installation",
   ].join("\n");
 }
+
+export function resolveFdBin(
+  explicit?: string,
+  which: WhichFn = Bun.which
+): string {
+  if (explicit) return explicit;
+
+  const found = which("fd");
+  if (found) return found;
+
+  throw new Error(fdMissingMessage());
+}
+
+export function fdMissingMessage(): string {
+  return [
+    "fd is required for Sessionizer directory sources but was not found on PATH.",
+    "Install it, then retry:",
+    "  brew install fd",
+    "  Docs: https://github.com/sharkdp/fd#installation",
+  ].join("\n");
+}

@@ -1,7 +1,11 @@
 import { describe, expect, it, mock } from "bun:test";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { HerdrError } from "../client/errors.ts";
 import type { Workspace } from "../client/types.ts";
+import type { SourceConfig } from "../config/config.ts";
 import type { WorktreeFlowRuntime } from "./flow.ts";
 import { WORKTREE_CANDIDATE_PREVIEW } from "../ui/previews.ts";
 import {
@@ -44,6 +48,7 @@ function testRuntime(
     resolver: { resolveExisting: mock(async () => undefined) },
     createLayout: mock(async (workspace: Workspace) => workspace),
     listProjects: mock(() => ["/repo"]),
+    listSourceEntries: mock(() => ["/repo"]),
     pickProject: mock(async () => ["/repo"]),
     pickWorktreeCandidate: mock(async () => null),
     promptBranch: mock(async () => "feature/test-flow"),
@@ -557,5 +562,175 @@ describe("runWorktree", () => {
 
     expect(pickWorktreeCandidate).not.toHaveBeenCalled();
     expect(promptBranch).toHaveBeenCalled();
+  });
+
+  it("aggregates, deduplicates, and sorts only Git sources", async () => {
+    const gitA: SourceConfig = {
+      id: "git-a",
+      label: "Git A",
+      kind: "git" as const,
+      roots: ["/a"],
+      depth: 3,
+      include_roots: false,
+    };
+    const directories: SourceConfig = {
+      id: "directories",
+      label: "Directories",
+      kind: "directory" as const,
+      roots: ["/directories"],
+      depth: 3,
+      include_roots: true,
+    };
+    const gitB: SourceConfig = {
+      id: "git-b",
+      label: "Git B",
+      kind: "git" as const,
+      roots: ["/b"],
+      depth: 2,
+      include_roots: false,
+    };
+    const listSourceEntries = mock((source: SourceConfig) =>
+      source.id === "git-a" ? ["/repo-b", "/repo-a"] : ["/repo-c", "/repo-a"]
+    );
+    const pickProject = mock(async () => null);
+
+    await runWorktree(
+      [],
+      testRuntime({
+        config: {
+          sources: [gitA, directories, gitB],
+          layout: { placement: "overlay", focus: "terminal" },
+          tabs: [],
+        },
+        listSourceEntries,
+        pickProject,
+      })
+    );
+
+    expect(listSourceEntries).toHaveBeenCalledTimes(2);
+    expect(listSourceEntries).toHaveBeenNthCalledWith(1, gitA);
+    expect(listSourceEntries).toHaveBeenNthCalledWith(2, gitB);
+    expect(pickProject).toHaveBeenCalledWith(
+      ["/repo-a", "/repo-b", "/repo-c"],
+      expect.anything()
+    );
+  });
+
+  it("deduplicates symlink-equivalent repositories across Git sources", async () => {
+    const actual = mkdtempSync(join(tmpdir(), "sessionizer-worktree-repo-"));
+    const aliasParent = mkdtempSync(
+      join(tmpdir(), "sessionizer-worktree-alias-")
+    );
+    const alias = join(aliasParent, "repo");
+    symlinkSync(actual, alias, "dir");
+    const gitA: SourceConfig = {
+      id: "git-a",
+      label: "Git A",
+      kind: "git",
+      roots: ["/a"],
+      depth: 1,
+      include_roots: false,
+    };
+    const gitB: SourceConfig = {
+      id: "git-b",
+      label: "Git B",
+      kind: "git",
+      roots: ["/b"],
+      depth: 1,
+      include_roots: false,
+    };
+    const pickProject = mock(async () => null);
+
+    try {
+      await runWorktree(
+        [],
+        testRuntime({
+          config: {
+            sources: [gitA, gitB],
+            layout: { placement: "overlay", focus: "terminal" },
+            tabs: [],
+          },
+          listSourceEntries: mock((source) =>
+            source.id === "git-a" ? [actual] : [alias]
+          ),
+          pickProject,
+        })
+      );
+
+      expect(pickProject).toHaveBeenCalledWith([actual], expect.anything());
+    } finally {
+      rmSync(alias, { force: true });
+      rmSync(aliasParent, { recursive: true, force: true });
+      rmSync(actual, { recursive: true, force: true });
+    }
+  });
+
+  it("exits interactive mode clearly when grouped config has no Git source", async () => {
+    const error = mock(() => {});
+    const pickProject = mock(async () => null);
+
+    await expect(
+      runWorktree(
+        [],
+        testRuntime({
+          config: {
+            sources: [
+              {
+                id: "directories",
+                label: "Directories",
+                kind: "directory",
+                roots: ["/directories"],
+                depth: 3,
+                include_roots: true,
+              },
+            ],
+            layout: { placement: "overlay", focus: "terminal" },
+            tabs: [],
+          },
+          pickProject,
+          logger: { log: mock(() => {}), error },
+        })
+      )
+    ).rejects.toThrow("unexpected exit 1");
+
+    expect(error).toHaveBeenCalledWith(
+      "No Git sources are configured for interactive worktree discovery."
+    );
+    expect(pickProject).not.toHaveBeenCalled();
+  });
+
+  it("keeps scripted worktree mode independent of grouped discovery", async () => {
+    const listSourceEntries = mock(() => ["/should-not-run"]);
+    const open = mock(async () => ({}));
+
+    await runWorktree(
+      ["--project", "/repo", "--branch", "feature/scripted"],
+      testRuntime({
+        config: {
+          sources: [
+            {
+              id: "directories",
+              label: "Directories",
+              kind: "directory",
+              roots: ["/directories"],
+              depth: 3,
+              include_roots: true,
+            },
+          ],
+          layout: { placement: "overlay", focus: "terminal" },
+          tabs: [],
+        },
+        listSourceEntries,
+        worktrees: { open, create: mock(async () => testWorkspace()) },
+      })
+    );
+
+    expect(listSourceEntries).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledWith({
+      workspaceId: undefined,
+      cwd: "/repo",
+      branch: "feature/scripted",
+      focus: true,
+    });
   });
 });

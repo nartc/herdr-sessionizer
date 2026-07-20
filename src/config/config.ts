@@ -31,6 +31,7 @@ interface RawConfig {
     git_only?: boolean;
     depth?: unknown;
   };
+  sources?: unknown;
   layout?: {
     placement?: string;
     focus?: string;
@@ -54,17 +55,60 @@ export interface TabConfig {
   panes: PaneConfig[];
 }
 
-export interface SessionizerConfig {
-  projects: {
-    roots: string[];
-    git_only: boolean;
-    depth: number;
-  };
+export interface ProjectConfig {
+  roots: string[];
+  git_only: boolean;
+  depth: number;
+}
+
+export type SourceKind = "git" | "directory";
+
+interface BaseSourceConfig {
+  id: string;
+  label: string;
+  roots: string[];
+  depth: number;
+}
+
+export interface GitSourceConfig extends BaseSourceConfig {
+  kind: "git";
+  include_roots: false;
+}
+
+export interface DirectorySourceConfig extends BaseSourceConfig {
+  kind: "directory";
+  include_roots: boolean;
+}
+
+export type SourceConfig = GitSourceConfig | DirectorySourceConfig;
+
+interface BaseSessionizerConfig {
   layout: {
     placement: PanePlacement;
     focus: string;
   };
   tabs: TabConfig[];
+}
+
+export type SessionizerConfig = BaseSessionizerConfig &
+  (
+    | {
+        projects: ProjectConfig;
+        sources?: undefined;
+      }
+    | {
+        projects?: undefined;
+        sources: SourceConfig[];
+      }
+  );
+
+export function hasGroupedSources(
+  config: SessionizerConfig
+): config is BaseSessionizerConfig & {
+  projects?: undefined;
+  sources: SourceConfig[];
+} {
+  return config.sources !== undefined;
 }
 
 export const REPO_LAYOUT_CONFIG_RELATIVE = join(".sessionizer", "config.toml");
@@ -92,7 +136,7 @@ export function resolveLayoutConfig(
     }
 
     return {
-      projects: globalConfig.projects,
+      ...globalConfig,
       layout: {
         placement: globalConfig.layout.placement,
         focus,
@@ -115,15 +159,10 @@ export function loadConfig(): SessionizerConfig {
   }
 
   const pluginConfig = loadRaw(pluginConfigPath);
-  const roots =
-    pluginConfig?.projects?.roots
-      ?.map(expandHome)
-      .filter((value) => value.trim().length > 0) ?? [];
-  if (roots.length === 0) {
-    throw new Error("Config must define at least one [projects].roots entry.");
-  }
-  const gitOnly = pluginConfig?.projects?.git_only ?? false;
-  const depth = asProjectDepth(pluginConfig?.projects?.depth);
+  const discovery =
+    pluginConfig?.sources === undefined
+      ? { projects: buildProjects(pluginConfig) }
+      : { sources: buildSources(pluginConfig.sources) };
 
   const focus = pluginConfig?.layout?.focus?.trim();
   if (!focus) {
@@ -131,17 +170,134 @@ export function loadConfig(): SessionizerConfig {
   }
 
   return {
-    projects: {
-      roots,
-      git_only: gitOnly,
-      depth,
-    },
+    ...discovery,
     layout: {
       placement: asPlacement(pluginConfig?.layout?.placement),
       focus,
     },
     tabs: buildTabs(pluginConfig),
   };
+}
+
+function buildProjects(config: RawConfig | undefined): ProjectConfig {
+  const roots =
+    config?.projects?.roots
+      ?.map(expandHome)
+      .filter((value) => value.trim().length > 0) ?? [];
+  if (roots.length === 0) {
+    throw new Error("Config must define at least one [projects].roots entry.");
+  }
+
+  return {
+    roots,
+    git_only: config?.projects?.git_only ?? false,
+    depth: asProjectDepth(config?.projects?.depth),
+  };
+}
+
+function buildSources(value: unknown): SourceConfig[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error("Config must define at least one [[sources]] entry.");
+  }
+
+  const seenIds = new Set<string>();
+  return value.map((entry, index) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new Error(`Source ${index + 1} must be a TOML table.`);
+    }
+
+    const raw = entry as Record<string, unknown>;
+    const id = asSourceId(raw.id, index);
+    if (seenIds.has(id)) {
+      throw new Error(`Config has duplicate source id '${id}'.`);
+    }
+    seenIds.add(id);
+
+    const kind = asSourceKind(raw.kind, id);
+    const includeRoots = asSourceIncludeRoots(raw.include_roots, id);
+    const base = {
+      id,
+      label: asSourceLabel(raw.label, id),
+      roots: asSourceRoots(raw.roots, id),
+      depth: asSourceDepth(raw.depth, id),
+    };
+
+    if (kind === "git") {
+      if (includeRoots) {
+        throw new Error(
+          `Source '${id}' include_roots=true is only supported for kind 'directory'.`
+        );
+      }
+      return { ...base, kind, include_roots: false };
+    }
+
+    return { ...base, kind, include_roots: includeRoots };
+  });
+}
+
+function asSourceId(value: unknown, index: number): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`Source ${index + 1} must define a non-empty id.`);
+  }
+
+  const id = value.trim();
+  if (/\p{Cc}/u.test(id)) {
+    throw new Error(
+      `Source ${index + 1} id cannot contain control characters.`
+    );
+  }
+  return id;
+}
+
+function asSourceLabel(value: unknown, id: string): string {
+  if (value === undefined) return id;
+  if (typeof value !== "string") {
+    throw new Error(`Source '${id}' label must be a string.`);
+  }
+  return value.trim() || id;
+}
+
+function asSourceKind(value: unknown, id: string): SourceKind {
+  if (value === "git" || value === "directory") return value;
+  throw new Error(`Source '${id}' kind must be 'git' or 'directory'.`);
+}
+
+function asSourceRoots(value: unknown, id: string): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error(`Source '${id}' must define at least one non-empty root.`);
+  }
+
+  const roots = value.map((root) => {
+    if (typeof root !== "string" || root.trim().length === 0) {
+      throw new Error(
+        `Source '${id}' must define at least one non-empty root.`
+      );
+    }
+    return expandHome(root.trim());
+  });
+
+  return roots;
+}
+
+function asSourceDepth(value: unknown, id: string): number {
+  if (value === undefined) return 1;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    !Number.isFinite(value) ||
+    value < 1
+  ) {
+    throw new Error(`Source '${id}' depth must be an integer >= 1.`);
+  }
+  return value;
+}
+
+function asSourceIncludeRoots(value: unknown, id: string): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new Error(`Source '${id}' include_roots must be a boolean.`);
+  }
+  return value;
 }
 
 function resolvePluginConfigDir(): string {

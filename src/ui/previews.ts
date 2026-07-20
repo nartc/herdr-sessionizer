@@ -1,19 +1,29 @@
-export const PROJECT_PREVIEW = [
-  "sh -c '",
-  'path="$1";',
-  'if [ -f "$path/README.md" ]; then',
-  "  if command -v bat >/dev/null 2>&1; then",
-  '    bat --color=always -- "$path/README.md";',
-  "  else",
-  '    head -50 "$path/README.md";',
-  "  fi;",
-  'elif [ -d "$path" ]; then',
-  '  command ls -la -- "$path" 2>/dev/null | head -50;',
-  "else",
-  '  printf "%s\\n" "$path";',
-  "fi",
-  "' sh {}",
-].join(" ");
+function pathPreview(placeholder: string): string {
+  return [
+    "sh -c '",
+    'path="$1";',
+    'if [ -f "$path/README.md" ]; then',
+    "  if command -v bat >/dev/null 2>&1; then",
+    '    bat --color=always -- "$path/README.md";',
+    "  else",
+    '    head -50 "$path/README.md";',
+    "  fi;",
+    'elif [ -d "$path" ]; then',
+    "  if command -v eza >/dev/null 2>&1; then",
+    '    eza --all --group-directories-first --color=always -- "$path" 2>/dev/null | head -50;',
+    "  else",
+    '    command ls -la -- "$path" 2>/dev/null | head -50;',
+    "  fi;",
+    "else",
+    '  printf "%s\\n" "$path";',
+    "fi",
+    `' sh ${placeholder}`,
+  ].join(" ");
+}
+
+export const PROJECT_PREVIEW = pathPreview("{}");
+export const DIRECTORY_BASE_PREVIEW = pathPreview("{4}");
+export const SESSIONIZER_PATH_PREVIEW = pathPreview("{5}");
 
 export const WORKSPACE_PREVIEW = [
   "sh -c '",

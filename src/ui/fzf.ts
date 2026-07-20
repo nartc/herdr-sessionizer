@@ -8,8 +8,28 @@ export interface PickOptions {
   withNth?: string;
   preview?: string;
   previewWindow?: string;
+  scheme?: "default" | "path" | "history";
+  wrap?: "char" | "word";
+  bind?: string;
   bin?: string;
   env?: Record<string, string>;
+}
+
+export function buildFzfArgs(bin: string, options: PickOptions = {}): string[] {
+  const args: string[] = [bin];
+  if (options.prompt) args.push("--prompt", options.prompt);
+  if (options.header) args.push("--header", options.header);
+  if (options.multi) args.push("--multi");
+  if (options.delimiter) args.push("--delimiter", options.delimiter);
+  if (options.withNth) args.push("--with-nth", options.withNth);
+  if (options.scheme) args.push("--scheme", options.scheme);
+  if (options.wrap) args.push(`--wrap=${options.wrap}`);
+  if (options.bind) args.push("--bind", options.bind);
+  if (options.preview) args.push("--preview", options.preview);
+  if (options.previewWindow) {
+    args.push("--preview-window", options.previewWindow);
+  }
+  return args;
 }
 
 export async function pick<T extends string>(
@@ -19,15 +39,7 @@ export async function pick<T extends string>(
   if (rows.length === 0) return null;
 
   const bin = resolveFzfBin(options.bin);
-  const args: string[] = [bin];
-  if (options.prompt) args.push("--prompt", options.prompt);
-  if (options.header) args.push("--header", options.header);
-  if (options.multi) args.push("--multi");
-  if (options.delimiter) args.push("--delimiter", options.delimiter);
-  if (options.withNth) args.push("--with-nth", options.withNth);
-  if (options.preview) args.push("--preview", options.preview);
-  if (options.previewWindow)
-    args.push("--preview-window", options.previewWindow);
+  const args = buildFzfArgs(bin, options);
 
   const proc = Bun.spawn(args, {
     stdin: "pipe",

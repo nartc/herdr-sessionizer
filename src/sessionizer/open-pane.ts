@@ -3,12 +3,13 @@ export {};
 import { Herdr } from "../client/herdr.ts";
 import { loadConfig } from "../config/config.ts";
 
-async function run(): Promise<void> {
+export async function openSessionizerPane(
+  entrypoint = "sessionizer",
+  extraEnv: Record<string, string> = {}
+): Promise<void> {
   const pluginId = process.env.HERDR_PLUGIN_ID;
   if (!pluginId) {
-    throw new Error(
-      "HERDR_PLUGIN_ID is required to open the sessionizer pane."
-    );
+    throw new Error("HERDR_PLUGIN_ID is required to open a Sessionizer pane.");
   }
 
   const herdr = new Herdr();
@@ -22,11 +23,15 @@ async function run(): Promise<void> {
     "--plugin",
     pluginId,
     "--entrypoint",
-    "sessionizer",
+    entrypoint,
     "--placement",
     placement,
     "--focus",
   ];
+
+  for (const [key, value] of Object.entries(extraEnv)) {
+    args.push("--env", `${key}=${value}`);
+  }
 
   if (placement !== "overlay") {
     if (process.env.HERDR_PANE_ID) {
@@ -39,7 +44,15 @@ async function run(): Promise<void> {
   await herdr.run(args);
 }
 
-run().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+if (import.meta.main) {
+  const entrypoint = process.argv[2] ?? "sessionizer";
+  const extraEnv: Record<string, string> = {};
+  if (entrypoint === "close-workspace" && process.env.HERDR_WORKSPACE_ID) {
+    extraEnv.SESSIONIZER_CALLER_WORKSPACE_ID = process.env.HERDR_WORKSPACE_ID;
+  }
+
+  openSessionizerPane(entrypoint, extraEnv).catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  });
+}

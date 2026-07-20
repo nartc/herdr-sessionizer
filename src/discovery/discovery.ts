@@ -2,9 +2,25 @@ import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
+import type { SourceConfig } from "../config/config.ts";
+import { resolveFdBin } from "../prerequisites/prerequisites.ts";
+
 export interface ProjectDiscoveryOptions {
   git_only?: boolean;
   depth?: number;
+}
+
+export interface FdCommandResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+export type FdRunner = (command: readonly string[]) => FdCommandResult;
+
+export interface SourceDiscoveryOptions {
+  fdBin?: string;
+  runFd?: FdRunner;
 }
 
 /**
@@ -27,41 +43,7 @@ export function listProjects(
   const seen = new Set<string>();
   const gitOnly = options.git_only ?? false;
 
-  // Expand glob expressions into concrete directories before discovery.
-  // Config-sourced entries arrive already `~`-expanded; expandHome here is
-  // defensive for direct callers/tests passing a raw `~/...` glob, since
-  // Bun.Glob does not understand `~`.
-  const expandedBases: string[] = [];
-  for (const base of bases) {
-    if (!hasGlobMeta(base)) {
-      expandedBases.push(base);
-      continue;
-    }
-    const pattern = expandHome(base);
-    try {
-      const matches = new Bun.Glob(pattern).scanSync({
-        cwd: "/",
-        absolute: true,
-        onlyFiles: false,
-        dot: false,
-      });
-      for (const p of matches) {
-        try {
-          // onlyFiles:false returns files + dirs; onlyDirs is unreliable in
-          // Bun (returns files too), so filter manually.
-          if (statSync(p).isDirectory()) expandedBases.push(p);
-        } catch {
-          // Path vanished mid-scan; skip it.
-        }
-      }
-    } catch (err) {
-      console.error(
-        `[sessionizer] glob pattern "${pattern}" failed: ${err instanceof Error ? err.message : err}`
-      );
-    }
-  }
-
-  for (const base of expandedBases) {
+  for (const base of expandBasePaths(bases)) {
     if (!existsSync(base)) continue;
 
     if (gitOnly) {
@@ -75,6 +57,121 @@ export function listProjects(
   }
 
   return [...seen].sort();
+}
+
+export interface ExistingRootOptions {
+  expandGlobs?: boolean;
+}
+
+export function listExistingRoots(
+  roots: readonly string[],
+  options: ExistingRootOptions = {}
+): string[] {
+  const expanded = expandBasePaths(roots, options.expandGlobs ?? true);
+  return [...new Set(expanded.filter(isDirectory).map(canonicalPath))].sort();
+}
+
+export function listSourceEntries(
+  source: SourceConfig,
+  options: SourceDiscoveryOptions = {}
+): string[] {
+  if (source.kind === "git") {
+    return listProjects(source.roots, {
+      git_only: true,
+      depth: source.depth,
+    });
+  }
+
+  const fdBin = resolveFdBin(options.fdBin);
+  const runFd = options.runFd ?? defaultFdRunner;
+  const seen = new Set<string>();
+
+  for (const configuredRoot of source.roots) {
+    const root = expandHome(configuredRoot);
+    if (!isDirectory(root)) continue;
+
+    if (source.include_roots) {
+      seen.add(canonicalPath(root));
+    }
+
+    const command = [
+      fdBin,
+      "--type",
+      "directory",
+      "--max-depth",
+      String(source.depth),
+      "--absolute-path",
+      "--print0",
+      ".",
+      root,
+    ];
+    const result = runFd(command);
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Directory source '${source.id}' failed for root '${root}' (fd exited ${result.exitCode}): ${result.stderr.trim() || "(no stderr)"}`
+      );
+    }
+
+    for (const path of result.stdout.split("\0")) {
+      if (!path) continue;
+      seen.add(canonicalPath(path));
+    }
+  }
+
+  return [...seen].sort();
+}
+
+function expandBasePaths(
+  bases: readonly string[],
+  expandGlobs = true
+): string[] {
+  const expanded: string[] = [];
+  for (const configuredBase of bases) {
+    const base = expandHome(configuredBase);
+    if (!expandGlobs || !hasGlobMeta(base)) {
+      expanded.push(base);
+      continue;
+    }
+
+    try {
+      const matches = new Bun.Glob(base).scanSync({
+        cwd: "/",
+        absolute: true,
+        onlyFiles: false,
+        dot: false,
+      });
+      for (const path of matches) {
+        try {
+          if (statSync(path).isDirectory()) expanded.push(path);
+        } catch {
+          // Path vanished mid-scan; skip it.
+        }
+      }
+    } catch (error) {
+      console.error(
+        `[sessionizer] glob pattern "${base}" failed: ${error instanceof Error ? error.message : error}`
+      );
+    }
+  }
+  return expanded;
+}
+
+function defaultFdRunner(command: readonly string[]): FdCommandResult {
+  const result = Bun.spawnSync([...command], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const decoder = new TextDecoder();
+  return {
+    exitCode: result.exitCode,
+    stdout: decoder.decode(result.stdout),
+    stderr: decoder.decode(result.stderr),
+  };
+}
+
+function stripTrailingDirectorySeparators(path: string): string {
+  if (/^\/+$/u.test(path)) return "/";
+  return path.replace(/\/+$/, "");
 }
 
 function discoverGitProjects(base: string, depth: number, seen: Set<string>) {
@@ -146,13 +243,23 @@ export function sanitizeName(name: string): string {
  */
 export function normalizePath(path: string | undefined): string {
   if (!path) return "";
-  return path.replace(/\/+$/, "");
+  return stripTrailingDirectorySeparators(path);
+}
+
+/**
+ * Canonicalize an existing filesystem path, falling back to normalized text.
+ */
+export function canonicalPath(path: string | undefined): string {
+  const normalized = normalizePath(path);
+  if (!normalized) return "";
+  return safeRealpath(normalized) ?? normalized;
 }
 
 /**
  * Expand a leading `~` to the user's home directory.
  */
 export function expandHome(value: string): string {
+  if (value === "~") return homedir();
   return value.startsWith("~/") ? value.replace("~", homedir()) : value;
 }
 

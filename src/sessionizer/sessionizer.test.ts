@@ -1,307 +1,268 @@
 import { describe, expect, it, mock } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 
-import type { SessionizerConfig } from "../config/config.ts";
 import type { Workspace } from "../client/types.ts";
+import type { SessionizerConfig } from "../config/config.ts";
 import type { LayoutPanes, LayoutTabs } from "../layouts/project.ts";
-import { runSessionizer } from "./sessionizer.ts";
+import { runSessionizer, type SessionizerRuntime } from "./sessionizer.ts";
 
-function testConfig(): SessionizerConfig {
+function groupedConfig(): SessionizerConfig {
   return {
-    projects: { roots: ["/projects"], git_only: false, depth: 1 },
-    layout: { placement: "overlay", focus: "assistant" },
+    sources: [
+      {
+        id: "git",
+        label: "Git projects",
+        kind: "git",
+        roots: ["/projects"],
+        depth: 3,
+        include_roots: false,
+      },
+      {
+        id: "directories",
+        label: "Directories",
+        kind: "directory",
+        roots: ["/directories"],
+        depth: 3,
+        include_roots: true,
+      },
+    ],
+    layout: { placement: "overlay", focus: "shell" },
     tabs: [],
   };
 }
 
-function testWorkspace(overrides?: Partial<Workspace>): Workspace {
+function legacyConfig(): SessionizerConfig {
+  return {
+    projects: { roots: ["/projects"], git_only: false, depth: 1 },
+    layout: { placement: "overlay", focus: "shell" },
+    tabs: [],
+  };
+}
+
+function workspace(overrides: Partial<Workspace> = {}): Workspace {
   return {
     workspace_id: "ws1",
-    label: "fieldnotes",
-    pane_count: 3,
-    tab_count: 2,
+    label: "workspace",
+    tab_count: 1,
+    pane_count: 1,
     ...overrides,
   };
 }
 
-function testTabs(): LayoutTabs {
+function tabs(): LayoutTabs {
   return {
-    create: mock(async () => ({ tab_id: "ws1:t1", workspace_id: "ws1" })),
+    create: mock(async () => ({ tab_id: "ws:t1", workspace_id: "ws" })),
     rename: mock(async () => {}),
     focus: mock(async () => {}),
   };
 }
 
-function testPanes(): LayoutPanes {
+function panes(): LayoutPanes {
   return {
     split: mock(async () => ({
-      pane_id: "ws1-2",
-      terminal_id: "term-2",
-      workspace_id: "ws1",
-      tab_id: "ws1:t1",
+      pane_id: "ws:p1",
+      terminal_id: "term",
+      workspace_id: "ws",
+      tab_id: "ws:t1",
     })),
     run: mock(async () => {}),
     rename: mock(async () => {}),
   };
 }
 
-describe("runSessionizer", () => {
-  it("focuses an existing workspace when selected from the first picker", async () => {
-    const focus = mock(async () => {});
-    const pickRows = mock(async (rows: readonly string[]) => [rows[0]!]);
+function runtime(
+  overrides: Partial<SessionizerRuntime> = {}
+): SessionizerRuntime {
+  return {
+    workspaces: {
+      list: mock(async () => []),
+      create: mock(async () => workspace({ workspace_id: "ws-new" })),
+      focus: mock(async () => {}),
+    },
+    tabs: tabs(),
+    panes: panes(),
+    config: groupedConfig(),
+    pickRows: mock(async () => null),
+    listProjects: mock(() => []),
+    listSourceEntries: mock((source) =>
+      source.kind === "git" ? ["/projects/repo"] : ["/directories/docs"]
+    ),
+    listPanes: mock(async () => []),
+    promptLabel: mock(async (defaultLabel) => defaultLabel),
+    openWorktreeFlow: mock(async () => {}),
+    createLayout: mock(async (created) => created),
+    logger: { log: mock(() => {}), error: mock(() => {}) },
+    exit: (code) => {
+      throw new Error(`unexpected exit ${code}`);
+    },
+    ...overrides,
+  };
+}
 
-    await runSessionizer({
-      workspaces: {
-        list: mock(async () => [testWorkspace()]),
-        create: mock(async (_options) => testWorkspace()),
-        focus,
-      },
-      tabs: testTabs(),
-      panes: testPanes(),
-      config: testConfig(),
-      pickRows,
-      listProjects: mock(() => ["/projects/fieldnotes"]),
-      createLayout: mock(async (workspace: Workspace) => workspace),
-      logger: { log: mock(() => {}), error: mock(() => {}) },
-      exit: (code) => {
-        throw new Error(`unexpected exit ${code}`);
-      },
-    });
-
-    expect(focus).toHaveBeenCalledWith("ws1");
-    expect(pickRows).toHaveBeenCalledTimes(1);
+function selectRowContaining(text: string) {
+  return mock(async (rows: readonly string[]) => {
+    const row = rows.find((candidate) => candidate.includes(text));
+    if (!row) throw new Error(`missing picker row containing '${text}'`);
+    return [row];
   });
+}
 
-  it("falls through to the project picker when the existing-session picker is dismissed", async () => {
-    const tabs = testTabs();
-    const panes = testPanes();
-    const create = mock(
-      async ({ cwd, label }: { cwd: string; label: string }) =>
-        testWorkspace({ cwd, label, workspace_id: "ws-project" })
+describe("runSessionizer", () => {
+  it("opens one annotated picker and creates the selected Git project", async () => {
+    const create = mock(async () =>
+      workspace({ workspace_id: "ws-git", cwd: "/projects/repo" })
     );
     const focus = mock(async () => {});
-    const createLayout = mock(async (workspace: Workspace) => workspace);
-    const pickRows = mock(
-      async (_rows: readonly string[], options?: { prompt?: string }) => {
-        if (options?.prompt === "Switch session (Esc for new): ") {
-          return null;
-        }
+    const createLayout = mock(async (created: Workspace) => created);
+    const pickRows = selectRowContaining("[git]");
 
-        return ["/projects/fieldnotes"];
-      }
+    await runSessionizer(
+      runtime({
+        pickRows,
+        workspaces: { list: mock(async () => []), create, focus },
+        createLayout,
+      })
     );
 
-    await runSessionizer({
-      workspaces: {
-        list: mock(async () => [testWorkspace()]),
-        create,
-        focus,
-      },
-      tabs,
-      panes,
-      config: testConfig(),
-      pickRows,
-      listProjects: mock(() => ["/projects/fieldnotes"]),
-      createLayout,
-      logger: { log: mock(() => {}), error: mock(() => {}) },
-      exit: (code) => {
-        throw new Error(`unexpected exit ${code}`);
-      },
-    });
-
-    expect(pickRows).toHaveBeenCalledTimes(2);
+    expect(pickRows).toHaveBeenCalledTimes(1);
+    expect(pickRows).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.stringContaining("[git]\tGit projects\t/projects/repo"),
+        expect.stringContaining("[dir]\tDirectories\t/directories/docs"),
+        expect.stringContaining("[wt]\tGit sources"),
+      ]),
+      expect.objectContaining({
+        header: "Enter open | Ctrl-/ preview | Esc cancel",
+        withNth: "4,2",
+        scheme: "path",
+        wrap: "char",
+        bind: "ctrl-/:toggle-preview",
+        previewWindow: "down,40%,hidden",
+      })
+    );
     expect(create).toHaveBeenCalledWith({
-      cwd: "/projects/fieldnotes",
-      label: "fieldnotes",
+      cwd: "/projects/repo",
+      label: "repo",
       focus: false,
     });
-    expect(createLayout).toHaveBeenCalledWith(
-      testWorkspace({
-        cwd: "/projects/fieldnotes",
-        label: "fieldnotes",
-        workspace_id: "ws-project",
-      }),
-      "/projects/fieldnotes",
-      testConfig(),
-      tabs,
-      panes
-    );
-    expect(focus).toHaveBeenCalledWith("ws-project");
+    expect(createLayout).toHaveBeenCalledTimes(1);
+    expect(focus).toHaveBeenCalledWith("ws-git");
   });
 
-  it("exits with an error when no projects are found", async () => {
-    const error = mock(() => {});
+  it("hides a redundant source label when grouped config has one source", async () => {
+    const config = groupedConfig();
+    config.sources = config.sources?.filter(
+      (source) => source.kind === "directory"
+    );
+    const pickRows = selectRowContaining("[dir]");
 
-    await expect(
-      runSessionizer({
+    await runSessionizer(
+      runtime({
+        config,
+        pickRows,
+        listSourceEntries: mock(() => ["/directories/docs"]),
         workspaces: {
-          list: mock(async () => []),
-          create: mock(async (_options) => testWorkspace()),
+          list: mock(async () => [
+            workspace({ workspace_id: "ws-docs", cwd: "/directories/docs" }),
+          ]),
+          create: mock(async () => workspace()),
           focus: mock(async () => {}),
         },
-        tabs: testTabs(),
-        panes: testPanes(),
-        config: testConfig(),
-        pickRows: mock(async () => null),
-        listProjects: mock(() => []),
-        createLayout: mock(async (workspace: Workspace) => workspace),
-        logger: { log: mock(() => {}), error },
-        exit: (code) => {
-          throw new Error(`exit ${code}`);
+      })
+    );
+
+    expect(pickRows).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ withNth: "4,2" })
+    );
+  });
+
+  it("focuses an exact directory workspace without creating a duplicate", async () => {
+    const create = mock(async () => workspace());
+    const focus = mock(async () => {});
+
+    await runSessionizer(
+      runtime({
+        pickRows: selectRowContaining("[dir]"),
+        workspaces: {
+          list: mock(async () => [
+            workspace({ workspace_id: "ws-docs", cwd: "/directories/docs" }),
+          ]),
+          create,
+          focus,
         },
       })
-    ).rejects.toThrow("exit 1");
-
-    expect(error).toHaveBeenCalledWith(
-      "No projects found in configured directories."
     );
+
+    expect(focus).toHaveBeenCalledWith("ws-docs");
+    expect(create).not.toHaveBeenCalled();
   });
 
-  it("creates, lays out, and focuses a new workspace from the project picker", async () => {
-    const tabs = testTabs();
-    const panes = testPanes();
-    const workspace = testWorkspace({
-      cwd: "/projects/herdr-sessionizer",
-      label: "herdr-sessionizer",
-      workspace_id: "ws-new",
-    });
-    const create = mock(async () => workspace);
-    const createLayout = mock(
-      async (createdWorkspace: Workspace) => createdWorkspace
+  it("delegates the annotated worktree entry to the existing worktree flow", async () => {
+    const openWorktreeFlow = mock(async () => {});
+
+    await runSessionizer(
+      runtime({
+        pickRows: selectRowContaining("[wt]"),
+        openWorktreeFlow,
+      })
     );
-    const focus = mock(async () => {});
-    const log = mock(() => {});
 
-    await runSessionizer({
-      workspaces: {
-        list: mock(async () => []),
-        create,
-        focus,
-      },
-      tabs,
-      panes,
-      config: testConfig(),
-      pickRows: mock(
-        async (_rows: readonly string[], options?: { prompt?: string }) => {
-          if (options?.prompt === "Switch session (Esc for new): ") {
-            return null;
-          }
+    expect(openWorktreeFlow).toHaveBeenCalledTimes(1);
+  });
 
-          return ["/projects/herdr-sessionizer"];
-        }
-      ),
-      listProjects: mock(() => ["/projects/herdr-sessionizer"]),
-      createLayout,
-      logger: { log, error: mock(() => {}) },
-      exit: (code) => {
-        throw new Error(`unexpected exit ${code}`);
-      },
-    });
+  it("keeps legacy project creation semantics in the direct picker", async () => {
+    const create = mock(async () =>
+      workspace({ workspace_id: "ws-legacy", cwd: "/projects/notes" })
+    );
+    const createLayout = mock(async (created: Workspace) => created);
+    const pickRows = selectRowContaining("/projects/notes");
 
+    await runSessionizer(
+      runtime({
+        config: legacyConfig(),
+        listProjects: mock(() => ["/projects/notes"]),
+        pickRows,
+        workspaces: {
+          list: mock(async () => []),
+          create,
+          focus: mock(async () => {}),
+        },
+        createLayout,
+      })
+    );
+
+    expect(pickRows).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ withNth: "4,2" })
+    );
     expect(create).toHaveBeenCalledWith({
-      cwd: "/projects/herdr-sessionizer",
-      label: "herdr-sessionizer",
+      cwd: "/projects/notes",
+      label: "notes",
       focus: false,
     });
-    expect(createLayout).toHaveBeenCalledWith(
-      workspace,
-      "/projects/herdr-sessionizer",
-      testConfig(),
-      tabs,
-      panes
-    );
-    expect(focus).toHaveBeenCalledWith("ws-new");
-    expect(log).toHaveBeenCalledWith(
-      "✓ workspace 'herdr-sessionizer' created and focused (ws-new)"
-    );
+    expect(createLayout).toHaveBeenCalledTimes(1);
   });
 
-  it("applies a repo-local layout override when creating a new workspace", async () => {
-    const projectRoot = mkdtempSync(join(tmpdir(), "sessionizer-project-"));
-    mkdirSync(join(projectRoot, ".sessionizer"), { recursive: true });
-    writeFileSync(
-      join(projectRoot, ".sessionizer", "config.toml"),
-      [
-        "[layout]",
-        'focus = "wiki"',
-        "",
-        "[tabs.wiki]",
-        'label = "wiki"',
-        "",
-        "[[tabs.wiki.panes]]",
-        'id = "git"',
-        'title = "lazygit"',
-        'command = "lazygit"',
-        "",
-      ].join("\n"),
-      "utf-8"
+  it("exits with a targeted error when configured roots discover nothing", async () => {
+    const error = mock(() => {});
+
+    const emptyConfig = groupedConfig();
+    emptyConfig.sources = emptyConfig.sources?.filter(
+      (source) => source.kind === "directory"
     );
 
-    const tabs = testTabs();
-    const panes = testPanes();
-    const workspace = testWorkspace({
-      cwd: projectRoot,
-      label: "repo-override",
-      workspace_id: "ws-override",
-    });
-    const createLayout = mock(
-      async (createdWorkspace: Workspace) => createdWorkspace
-    );
-    const config = testConfig();
+    await expect(
+      runSessionizer(
+        runtime({
+          config: emptyConfig,
+          listSourceEntries: mock(() => []),
+          logger: { log: mock(() => {}), error },
+        })
+      )
+    ).rejects.toThrow("unexpected exit 1");
 
-    await runSessionizer({
-      workspaces: {
-        list: mock(async () => []),
-        create: mock(async () => workspace),
-        focus: mock(async () => {}),
-      },
-      tabs,
-      panes,
-      config,
-      pickRows: mock(
-        async (_rows: readonly string[], options?: { prompt?: string }) => {
-          if (options?.prompt === "Switch session (Esc for new): ") {
-            return null;
-          }
-
-          return [projectRoot];
-        }
-      ),
-      listProjects: mock(() => [projectRoot]),
-      createLayout,
-      logger: { log: mock(() => {}), error: mock(() => {}) },
-      exit: (code) => {
-        throw new Error(`unexpected exit ${code}`);
-      },
-    });
-
-    expect(createLayout).toHaveBeenCalledWith(
-      workspace,
-      projectRoot,
-      {
-        ...config,
-        layout: { placement: "overlay", focus: "wiki" },
-        tabs: [
-          {
-            id: "wiki",
-            label: "wiki",
-            panes: [
-              {
-                id: "git",
-                from: undefined,
-                title: "lazygit",
-                split: undefined,
-                command: "lazygit",
-                accept_command_override: false,
-              },
-            ],
-          },
-        ],
-      },
-      tabs,
-      panes
+    expect(error).toHaveBeenCalledWith(
+      "No projects or directories found in configured roots."
     );
   });
 });

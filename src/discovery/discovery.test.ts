@@ -1,5 +1,6 @@
 import {
   mkdirSync,
+  mkdtempSync,
   rmSync,
   rmdirSync,
   symlinkSync,
@@ -7,11 +8,19 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, mock } from "bun:test";
 
+import type {
+  DirectorySourceConfig,
+  GitSourceConfig,
+  SourceConfig,
+} from "../config/config.ts";
 import {
+  canonicalPath,
   expandHome,
+  listExistingRoots,
   listProjects,
+  listSourceEntries,
   normalizePath,
   sanitizeName,
   shellQuote,
@@ -65,8 +74,9 @@ describe("normalizePath", () => {
     expect(normalizePath("/home/user/projects")).toBe("/home/user/projects");
   });
 
-  it("handles root path with trailing slash", () => {
-    expect(normalizePath("/")).toBe("");
+  it("preserves equivalent filesystem root spellings", () => {
+    expect(normalizePath("/")).toBe("/");
+    expect(normalizePath("///")).toBe("/");
   });
 });
 
@@ -92,6 +102,10 @@ describe("expandHome", () => {
     const result = expandHome("~/foo");
     expect(result).toStartWith("/");
     expect(result).toEndWith("/foo");
+  });
+
+  it("expands a root equal to ~", () => {
+    expect(expandHome("~")).toBe(process.env.HOME!);
   });
 });
 
@@ -150,9 +164,9 @@ describe("worktreeSlug", () => {
 
 // Helper: create a sandbox with known subdirectories and a file
 function setupSandbox(): string {
-  const sandbox = join(tmpdir(), "herdr-sessionizer-test-discovery");
-  rmSync(sandbox, { recursive: true, force: true });
-  mkdirSync(sandbox, { recursive: true });
+  const sandbox = mkdtempSync(
+    join(tmpdir(), "herdr-sessionizer-test-discovery-")
+  );
   mkdirSync(join(sandbox, "project-a"), { recursive: true });
   mkdirSync(join(sandbox, "project-b"), { recursive: true });
   mkdirSync(join(sandbox, "project-c"), { recursive: true });
@@ -195,9 +209,7 @@ describe("listProjects", () => {
   });
 
   it("discovers projects from multiple base roots", () => {
-    const extraRoot = join(tmpdir(), "herdr-sessionizer-extra");
-    rmSync(extraRoot, { recursive: true, force: true });
-    mkdirSync(extraRoot, { recursive: true });
+    const extraRoot = mkdtempSync(join(tmpdir(), "herdr-sessionizer-extra-"));
     mkdirSync(join(extraRoot, "project-d"), { recursive: true });
 
     try {
@@ -234,10 +246,10 @@ describe("listProjects", () => {
   });
 
   it("includes symlinked git repos when git_only is enabled", () => {
-    const external = join(tmpdir(), "herdr-sessionizer-external-repo");
+    const external = mkdtempSync(
+      join(tmpdir(), "herdr-sessionizer-external-repo-")
+    );
     const link = join(sandbox, "linked-repo");
-    rmSync(external, { recursive: true, force: true });
-    rmSync(link, { recursive: true, force: true });
     mkdirSync(join(external, ".git"), { recursive: true });
     symlinkSync(external, link, "dir");
 
@@ -255,9 +267,7 @@ describe("listProjects", () => {
 // Helper: create a sandbox with a/b/x/y layout, a nested project, and a
 // file that globs must not surface as a project.
 function setupGlobSandbox(): string {
-  const sandbox = join(tmpdir(), "herdr-sessionizer-test-globs");
-  rmSync(sandbox, { recursive: true, force: true });
-  mkdirSync(sandbox, { recursive: true });
+  const sandbox = mkdtempSync(join(tmpdir(), "herdr-sessionizer-test-globs-"));
   for (const dir of ["a/x", "a/y", "b/x", "b/y", "a/nested/proj"]) {
     mkdirSync(join(sandbox, dir), { recursive: true });
   }
@@ -328,8 +338,9 @@ describe("listProjects with globs", () => {
   it("composes glob expansion with git_only and depth (ghq layout)", () => {
     // Fresh sandbox modelling <host>/<owner>/<repo> with a non-repo child
     // that git_only must skip.
-    const hostRoot = join(tmpdir(), "herdr-sessionizer-test-globs-ghq");
-    rmSync(hostRoot, { recursive: true, force: true });
+    const hostRoot = mkdtempSync(
+      join(tmpdir(), "herdr-sessionizer-test-globs-ghq-")
+    );
     mkdirSync(join(hostRoot, "owner-a", "repo-x", ".git"), { recursive: true });
     mkdirSync(join(hostRoot, "owner-b", "repo-y", ".git"), { recursive: true });
     mkdirSync(join(hostRoot, "owner-a", "not-a-repo"), { recursive: true });
@@ -348,6 +359,219 @@ describe("listProjects with globs", () => {
       expect(projects).not.toContain(join(hostRoot, "owner-a", "not-a-repo"));
     } finally {
       rmSync(hostRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+function source(
+  kind: "git",
+  roots: string[],
+  overrides?: Partial<GitSourceConfig>
+): GitSourceConfig;
+function source(
+  kind: "directory",
+  roots: string[],
+  overrides?: Partial<DirectorySourceConfig>
+): DirectorySourceConfig;
+function source(
+  kind: SourceConfig["kind"],
+  roots: string[],
+  overrides: Partial<SourceConfig> = {}
+): SourceConfig {
+  const base = { id: kind, label: kind, roots, depth: 3 };
+  if (kind === "git") {
+    return {
+      ...base,
+      ...(overrides as Partial<GitSourceConfig>),
+      kind,
+      include_roots: false,
+    };
+  }
+  return {
+    ...base,
+    ...(overrides as Partial<DirectorySourceConfig>),
+    kind,
+    include_roots:
+      (overrides as Partial<DirectorySourceConfig>).include_roots ?? true,
+  };
+}
+
+describe("listSourceEntries", () => {
+  it("uses existing recursive discovery for Git sources without invoking fd", () => {
+    const root = mkdtempSync(join(tmpdir(), "herdr-sessionizer-source-git-"));
+    mkdirSync(join(root, "org", "repo", ".git"), { recursive: true });
+    const runFd = mock(() => ({ exitCode: 0, stdout: "", stderr: "" }));
+
+    try {
+      expect(
+        listSourceEntries(source("git", [root], { depth: 2 }), {
+          fdBin: "/custom/fd",
+          runFd,
+        })
+      ).toEqual([join(root, "org", "repo")]);
+      expect(runFd).not.toHaveBeenCalled();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("includes roots, forwards depth to fd, deduplicates, and sorts", () => {
+    const root = mkdtempSync(
+      join(tmpdir(), "herdr-sessionizer-source-directories-")
+    );
+    const childA = join(root, "a");
+    const childB = join(root, "b");
+    mkdirSync(childA);
+    mkdirSync(childB);
+    const runFd = mock(() => ({
+      exitCode: 0,
+      stdout: `${childB}/\0${childA}/\0${childA}/\0`,
+      stderr: "",
+    }));
+
+    try {
+      const entries = listSourceEntries(source("directory", [root]), {
+        fdBin: "/custom/fd",
+        runFd,
+      });
+
+      expect(runFd).toHaveBeenCalledWith([
+        "/custom/fd",
+        "--type",
+        "directory",
+        "--max-depth",
+        "3",
+        "--absolute-path",
+        "--print0",
+        ".",
+        root,
+      ]);
+      expect(entries).toEqual([
+        canonicalPath(root),
+        canonicalPath(childA),
+        canonicalPath(childB),
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("canonicalizes configured roots and fd output before deduplication", () => {
+    const actual = mkdtempSync(
+      join(tmpdir(), "herdr-sessionizer-source-canonical-")
+    );
+    const aliasParent = mkdtempSync(
+      join(tmpdir(), "herdr-sessionizer-source-alias-")
+    );
+    const alias = join(aliasParent, "root");
+    const child = join(actual, "child");
+    mkdirSync(child);
+    symlinkSync(actual, alias, "dir");
+
+    try {
+      expect(
+        listSourceEntries(source("directory", [alias]), {
+          fdBin: "/custom/fd",
+          runFd: () => ({
+            exitCode: 0,
+            stdout: `${actual}/\0${child}/\0`,
+            stderr: "",
+          }),
+        })
+      ).toEqual([canonicalPath(actual), canonicalPath(child)]);
+    } finally {
+      rmSync(alias, { force: true });
+      rmSync(aliasParent, { recursive: true, force: true });
+      rmSync(actual, { recursive: true, force: true });
+    }
+  });
+
+  it("skips missing roots without invoking fd", () => {
+    const runFd = mock(() => ({ exitCode: 0, stdout: "", stderr: "" }));
+
+    expect(
+      listSourceEntries(source("directory", ["/definitely/missing/root"]), {
+        fdBin: "/custom/fd",
+        runFd,
+      })
+    ).toEqual([]);
+    expect(runFd).not.toHaveBeenCalled();
+  });
+
+  it("does not include roots when include_roots is false", () => {
+    const root = mkdtempSync(
+      join(tmpdir(), "herdr-sessionizer-source-no-root-")
+    );
+
+    try {
+      expect(
+        listSourceEntries(
+          source("directory", [root], { include_roots: false }),
+          {
+            fdBin: "/custom/fd",
+            runFd: () => ({ exitCode: 0, stdout: "", stderr: "" }),
+          }
+        )
+      ).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces fd failures with source and root context", () => {
+    const root = mkdtempSync(
+      join(tmpdir(), "herdr-sessionizer-source-failure-")
+    );
+
+    try {
+      expect(() =>
+        listSourceEntries(source("directory", [root], { id: "dirs" }), {
+          fdBin: "/custom/fd",
+          runFd: () => ({
+            exitCode: 2,
+            stdout: "",
+            stderr: "permission denied",
+          }),
+        })
+      ).toThrow(
+        `Directory source 'dirs' failed for root '${root}' (fd exited 2): permission denied`
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("listExistingRoots", () => {
+  it("expands globs, skips missing roots, canonicalizes, and deduplicates", () => {
+    const parent = mkdtempSync(join(tmpdir(), "sessionizer-root-glob-"));
+    const first = join(parent, "first");
+    const second = join(parent, "second");
+    const alias = join(parent, "alias");
+    mkdirSync(first);
+    mkdirSync(second);
+    symlinkSync(first, alias, "dir");
+
+    try {
+      expect(
+        listExistingRoots([join(parent, "*"), alias, join(parent, "missing")])
+      ).toEqual([canonicalPath(first), canonicalPath(second)]);
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("treats grouped directory roots literally when glob expansion is disabled", () => {
+    const parent = mkdtempSync(join(tmpdir(), "sessionizer-root-literal-"));
+    const child = join(parent, "child");
+    mkdirSync(child);
+
+    try {
+      expect(
+        listExistingRoots([join(parent, "*")], { expandGlobs: false })
+      ).toEqual([]);
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
     }
   });
 });

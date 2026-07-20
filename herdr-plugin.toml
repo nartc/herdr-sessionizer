@@ -14,6 +14,21 @@ title = "Open sessionizer"
 command = ["bun", "run", "src/sessionizer/open-pane.ts"]
 
 [[actions]]
+id = "workspace-open"
+title = "Open existing workspace"
+command = ["bun", "run", "src/sessionizer/open-pane.ts", "workspace-open"]
+
+[[actions]]
+id = "new-directory"
+title = "Create directory workspace"
+command = ["bun", "run", "src/sessionizer/open-pane.ts", "new-directory"]
+
+[[actions]]
+id = "close-workspace"
+title = "Close workspace"
+command = ["bun", "run", "src/sessionizer/open-pane.ts", "close-workspace"]
+
+[[actions]]
 id = "worktree-open"
 title = "Open worktree"
 command = ["bun", "run", "src/worktree/open-worktree-pane.ts"]
@@ -23,6 +38,24 @@ id = "sessionizer"
 title = "Sessionizer"
 placement = "overlay"
 command = ["bun", "run", "src/sessionizer/sessionizer-pane.ts"]
+
+[[panes]]
+id = "workspace-open"
+title = "Workspaces"
+placement = "overlay"
+command = ["bun", "run", "src/sessionizer/workspace-open-pane.ts"]
+
+[[panes]]
+id = "new-directory"
+title = "New Directory"
+placement = "overlay"
+command = ["bun", "run", "src/sessionizer/new-directory-pane.ts"]
+
+[[panes]]
+id = "close-workspace"
+title = "Close Workspace"
+placement = "overlay"
+command = ["bun", "run", "src/sessionizer/close-workspace-pane.ts"]
 
 [[panes]]
 id = "worktree"

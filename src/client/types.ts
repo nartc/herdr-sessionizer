@@ -5,6 +5,7 @@ export interface Workspace {
   worktree?: WorktreeProvenance;
   tab_count?: number;
   pane_count?: number;
+  focused?: boolean;
   [key: string]: unknown;
 }
 
@@ -35,5 +36,7 @@ export interface Pane {
   terminal_id: string;
   workspace_id: string;
   tab_id: string;
+  cwd?: string;
+  foreground_cwd?: string;
   [key: string]: unknown;
 }

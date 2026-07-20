@@ -8,8 +8,25 @@ export interface SplitOptions {
   focus?: boolean;
 }
 
+// Herdr spawns plugin panes (including this sessionizer overlay) in the
+// current workspace with cwd set to the plugin root, so the plugin's own pane
+// must never count as evidence of which path a workspace represents.
+export function excludeSelfPane(
+  panes: readonly Pane[],
+  selfPaneId: string | undefined = process.env.HERDR_PANE_ID
+): Pane[] {
+  return panes.filter((pane) => pane.pane_id !== selfPaneId);
+}
+
 export class Panes {
   constructor(private readonly herdr: Herdr) {}
+
+  async list(workspaceId?: string): Promise<Pane[]> {
+    const args = ["pane", "list"];
+    if (workspaceId) args.push("--workspace", workspaceId);
+    const response = await this.herdr.json<{ result: { panes: Pane[] } }>(args);
+    return response.result.panes;
+  }
 
   async split(paneId: string, options: SplitOptions): Promise<Pane> {
     const args = ["pane", "split", paneId, "--direction", options.direction];

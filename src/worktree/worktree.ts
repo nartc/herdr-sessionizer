@@ -1,4 +1,4 @@
-import { listProjects } from "../discovery/discovery.ts";
+import { listProjects, listSourceEntries } from "../discovery/discovery.ts";
 
 import { Herdr } from "../client/herdr.ts";
 import { loadConfig } from "../config/config.ts";
@@ -59,6 +59,7 @@ function createRuntime(): WorktreeFlowRuntime {
         options
       ),
     listProjects,
+    listSourceEntries,
     pickProject: pick,
     pickWorktreeCandidate: pick,
     promptBranch: promptBranchName,

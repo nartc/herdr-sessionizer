@@ -8,7 +8,9 @@ import {
   type LayoutTabs,
 } from "./project.ts";
 
-function testConfig(overrides?: Partial<SessionizerConfig>): SessionizerConfig {
+function testConfig(
+  overrides?: Partial<Pick<SessionizerConfig, "layout" | "tabs">>
+): SessionizerConfig {
   return {
     projects: { roots: ["/tmp"], git_only: false, depth: 1 },
     layout: { placement: "overlay", focus: "assistant" },

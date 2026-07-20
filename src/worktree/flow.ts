@@ -1,9 +1,14 @@
-import { normalizePath, sanitizeName } from "../discovery/discovery.ts";
+import {
+  canonicalPath,
+  normalizePath,
+  sanitizeName,
+  type ProjectDiscoveryOptions,
+} from "../discovery/discovery.ts";
 
 import { HerdrError } from "../client/errors.ts";
 import type { Workspace } from "../client/types.ts";
-import type { SessionizerConfig } from "../config/config.ts";
-import { resolveLayoutConfig } from "../config/config.ts";
+import type { SessionizerConfig, SourceConfig } from "../config/config.ts";
+import { hasGroupedSources, resolveLayoutConfig } from "../config/config.ts";
 import type { PickOptions } from "../ui/fzf.ts";
 import { PROJECT_PREVIEW, WORKTREE_CANDIDATE_PREVIEW } from "../ui/previews.ts";
 import type { WorktreeResolver } from "./resolver.ts";
@@ -63,8 +68,9 @@ export interface WorktreeFlowRuntime {
   createLayout: LayoutApplier;
   listProjects: (
     roots: string[],
-    options?: SessionizerConfig["projects"]
+    options?: ProjectDiscoveryOptions
   ) => string[];
+  listSourceEntries: (source: SourceConfig) => string[];
   pickProject: PickRows;
   pickWorktreeCandidate: PickRows;
   promptBranch: () => Promise<string>;
@@ -156,14 +162,39 @@ export async function runWorktreeFlow(
   });
 }
 
+function listInteractiveProjects(runtime: WorktreeFlowRuntime): string[] {
+  if (!hasGroupedSources(runtime.config)) {
+    return runtime.listProjects(
+      runtime.config.projects.roots,
+      runtime.config.projects
+    );
+  }
+
+  const gitSources = runtime.config.sources.filter(
+    (source) => source.kind === "git"
+  );
+  if (gitSources.length === 0) {
+    runtime.logger.error(
+      "No Git sources are configured for interactive worktree discovery."
+    );
+    runtime.exit(1);
+  }
+
+  const projects = new Map<string, string>();
+  for (const source of gitSources) {
+    for (const project of runtime.listSourceEntries(source)) {
+      const key = canonicalPath(project);
+      if (!projects.has(key)) projects.set(key, project);
+    }
+  }
+  return [...projects.values()].sort();
+}
+
 async function resolveInteractiveIntent(
   runtime: WorktreeFlowRuntime,
   workspaces: readonly Workspace[]
 ): Promise<WorktreeIntent> {
-  const projects = runtime.listProjects(
-    runtime.config.projects.roots,
-    runtime.config.projects
-  );
+  const projects = listInteractiveProjects(runtime);
   if (projects.length === 0) {
     runtime.logger.error("No projects found in configured directories.");
     runtime.exit(1);
